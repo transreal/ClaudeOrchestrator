@@ -1,11 +1,11 @@
 # ClaudeOrchestrator_workflow API リファレンス
 
-Multi-token Petri net (MTP) workflow engine。`ClaudeOrchestrator``Workflow`` 名前空間。
+Multi-token Petri net (MTP) workflow engine。`ClaudeOrchestrator`Workflow`` 名前空間。
 
 ## バージョン
 
 ### $WorkflowVersion
-型: String
+型: String, 初期値: "2026-05-16-async-handler-z-stage1"
 パッケージのバージョン文字列を返す。
 
 ## 型ビルダー
@@ -27,14 +27,14 @@ Options: "Capacity" -> Infinity, "Visibility" -> "Internal" ("Internal"|"UserVis
 ### WorkflowTransition[name, opts]
 transition Association を生成する。
 → Association
-Options: "InputArcs" -> {} (List of <|"Place"->...,"Multiplicity"->1,"TokenKind"->...|>), "OutputArcs" -> {} (同形式), "Guard" -> None (Function|None), "Executor" -> "PureFunction" ("ClaudeRuntime"|"PackageManager"|"PureFunction"|"External"|"RuntimeSession"), "RuntimeSpec" -> <||> (Association), "RetryPolicy" -> <||> (Association), "AccessPolicy" -> <||> (Association), "Timeout" -> None (Quantity|None), "Priority" -> 0 (Integer)
+Options: "InputArcs" -> {} (List of <|"Place"->...,"Multiplicity"->1,"TokenKind"->...|>), "OutputArcs" -> {} (同形式), "Guard" -> None (Function|None), "Executor" -> "PureFunction" ("ClaudeRuntime"|"PackageManager"|"PureFunction"|"External"|"Subkernel"|"RuntimeSession"), "RuntimeSpec" -> <||> (Association), "RetryPolicy" -> <||> (Association), "AccessPolicy" -> <||> (Association), "Timeout" -> None (Quantity|None), "Priority" -> 0 (Integer), "Description" -> "" (String)
 
-"RuntimeSession" executor は [[$ClaudeRuntimeSessionExecutor]] seam 経由で実行される。
+"RuntimeSession" executor は [[$ClaudeRuntimeSessionExecutor]] seam 経由で実行される。"Subkernel" executor は ClaudeSubkernelPollTick / $ClaudeSubkernelSubmit 経由で AwaitingLLM 機構に接続される。
 
 ### WorkflowNet[opts]
 WorkflowNet 全体 Association を生成する。
 → Association
-Options: "WorkflowId" -> Automatic, "SourcePlace" -> 必須 (String), "FinalPlaces" -> {"Done"} (List), "Places" -> <||> (Association), "Transitions" -> <||> (Association), "InitialMarking" -> <||> (Association), "Description" -> "" (String), "ParentRuntime" -> Missing[] (String|Missing[]), "DefaultAwaitingLLMTimeout" -> None (2026-05-17; NumericQ かつ > 0 のとき全 transition のデフォルト AwaitingLLM timeout 秒数。trans.RuntimeSpec.AwaitingLLMTimeout が優先)
+Options: "WorkflowId" -> Automatic, "SourcePlace" -> "Start" (String), "FinalPlaces" -> {"Done"} (List), "Places" -> <||> (Association), "Transitions" -> <||> (Association), "InitialMarking" -> <||> (Association), "Description" -> "" (String), "ParentRuntime" -> Missing[] (String|Missing[]), "DefaultAwaitingLLMTimeout" -> None (2026-05-17; NumericQ かつ > 0 のとき全 transition のデフォルト AwaitingLLM timeout 秒数。trans.RuntimeSpec.AwaitingLLMTimeout が優先)
 
 ## ワークフロー作成・投入
 
@@ -44,14 +44,14 @@ WorkflowNet spec を validate し、WorkflowId を発行、内部 registry に�
 Options: "ValidateStrict" -> True (validation エラーを Throw), "Description" -> "", "ParentRuntime" -> Missing[]
 
 ### ClaudeSubmitToken[wid, token, place:Automatic] → Association
-token を WorkflowNet の指定 place に投入する (デフォルトは SourcePlace)。multi-source workflow で各 place を直接 seed できる。
+token を WorkflowNet の指定 place に投入する (デフォルトは SourcePlace)。multi-source workflow で各 place を直接 seed できる。同一 TokenId が既に registry にある間は marking を変更せず Duplicate を返す (安定 TokenId の重複検査)。
 
 ### ClaudeSubmitInputs[wid, payload_Association, place:Automatic] → Association
 payload を Kind="Task" の Token として SourcePlace (または指定 place) に投入する糖衣。
 例: `ClaudeSubmitInputs[wid, <|"Text" -> text|>]`
 
 ### ClaudeBindAndSubmit[wid, vars__Symbol] / ClaudeBindAndSubmit[wid, varsList_List]
-HoldRest。Global シンボル群の SymbolName と現在値から Payload Association を構築し、SourcePlace の Token として投入する。
+HoldRest。Global シンボル群の SymbolName と現在値から Payload Association を構築し、SourcePlace の Token として投入する。キーは SymbolName そのまま (case 変換なし、Unicode 変数名可)。
 → Association
 例:
 ```
@@ -112,7 +112,7 @@ Stuck 判定時に AwaitingLLMTransitions 以外の legitimate wait (session epi
 Options: "ForceAllow" -> False (テスト用、NBAccess check をバイパス)
 
 ### ClaudeStepWorkflow[wid, opts] → Association
-enabled transition から Priority 最優先の 1 つを fire。Stuck なら Status -> "Stuck"。
+enabled transition から Priority 最優先の 1 つを fire。Stuck なら Status -> "Stuck"。Paused/Cancelled/Done なら Status -> "Skipped"。Options は ClaudeFireTransition と同じ ("ForceAllow" -> False)。
 
 ### ClaudeRunWorkflow[wid, opts]
 sink 到達 / enabled が空 / MaxSteps 到達まで Step 反復。
@@ -135,7 +135,7 @@ Status を "Paused" にする。Pause 中は Step/Run が "Skipped" を返す。
 "Paused" を "Running" に戻す。Paused でないときは何もせず現在 Status を返す。
 
 ### ClaudeCancelWorkflow[wid] → Association
-Status を "Cancelled" にする。再開不可。Async 実行中にも効き polling task entry もクリーンアップする。
+Status を "Cancelled" にする。再開不可。Async 実行中にも効き polling task entry もクリーンアップする。AwaitingLLM 全エントリもクリアし Trace に discard event を残す。
 
 ## 非同期 (Async)
 
@@ -162,7 +162,7 @@ output 形式:
 - `<|"Payload" -> <|...|>|>` (推奨)
 - `<|... payload キー ...|>` ("Payload" ラップなし)
 
-awaitId が見つからない場合 (Cancel 後の callback 遅延到着等) は $Failed をサイレント返却。
+awaitId が見つからない場合 (Cancel 後の callback 遅延到着等) は $Failed をサイレント返却。他 Place への伝播は次の polling tick が拾う。
 
 timeout 機構: transition.RuntimeSpec.AwaitingLLMTimeout または wf.DefaultAwaitingLLMTimeout 指定時、Awaiting 突入時に SessionSubmit[ScheduledTask] でタイマー仕込み。timeout 経過で自動発火し、Payload に `"_timeout" -> True`, `"_handler" -> transitionName` を付与。二重発火は silent discard (Trace に TransitionCallbackDiscarded)。
 
@@ -239,11 +239,11 @@ Options: "SnapshotDir" -> Automatic
 外部 WolframScript ジョブ (Phase 4.A) との接続ポーリング関数とフック変数。実体は `ClaudeRuntime_externalrunner.wl` が `ClaudeWireExternalRunner[]` 経由で差し込む。
 
 ### ClaudeExternalJobPollTick[] → Association
-`AwaitingLLMTransitions` に登録された External WolframScript job を走査し、status を読んで完了/失敗/timeout を処理する。Completed → `ClaudeCompleteHandlerOutput` で output ref token を produce (slot も OutputArc 経由で返却)。Failed/Expired → `RetryPolicy` に従い再起動または terminal failure。Running → no-op。timeout は poller が単独所有 (External では `AwaitingLLMTimeout` を使わない: v7 C1)。
+`AwaitingLLMTransitions` に登録された External WolframScript job を走査し、status を読んで完了/失敗/timeout を処理する。Completed → `ClaudeCompleteHandlerOutput` で output ref token を produce (slot も OutputArc 経由で返却)。Failed/Expired → `RetryPolicy` に従い同一 JobDir で再起動 (slot 保持) または terminal failure。Running → no-op。timeout は poller が単独所有 (External では `AwaitingLLMTimeout` を使わない: v7 C1)。
 返り値: `<|"Polled"->_Integer, "Results"->{...}|>`
 
 ### $ClaudeExternalJobLauncher
-型: Function | Automatic, 初期値: Automatic (未設定 Failure)
+型: Function | Automatic, 初期値: Automatic (未設定 Failure: ExternalRunnerNotConfigured)
 External job を起動する関数フック。`fn[jobSpec] → <|"Status"->"Launched"|"Failed", "JobID", "JobDir", "PID", "Reason"|>`。`ClaudeRuntime_externalrunner.wl` が `ClaudeWireExternalRunner[]` で差し込む。テストで mock 注入可。
 
 ### $ClaudeExternalJobStatusReader

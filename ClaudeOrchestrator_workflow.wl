@@ -3495,7 +3495,7 @@ iExternalHandleTimeout[wid_String, aid_String, entry_Association,
    ════════════════════════════════════════════════════════ *)
 
 ClaudeOrchestrator`Workflow`ClaudeSubmitExternalHeldExprJob::usage =
-  "ClaudeSubmitExternalHeldExprJob[HoldComplete[expr], opts] は承認済み held expr を External executor (WolframScript ジョブ) へ 1 遷移 WorkflowNet として投入する。opts: \"Timeout\" (既定 3600 秒), \"BootstrapFiles\" (子プロセスで先行ロードするパッケージ), \"NotifyNotebook\" (完了 summary の書込先 NotebookObject), \"AccessSpec\" (Automatic = WolframScriptTask role), \"MaxRetries\" (既定 0), \"Handler\" (既定 \"ApprovedHeldExpr\"), \"SeatPriority\" (席取得優先度; Automatic = 40, >=90 で FE 対話用 Reserve へ食い込み可 -- ユーザー操作起点のジョブ用)。返り値: <|\"Status\"->\"Submitted\", \"JobID\", \"JobDir\", \"WorkflowId\", \"Head\"|> または <|\"Status\"->\"Failed\", \"Reason\"|>。";
+  "ClaudeSubmitExternalHeldExprJob[HoldComplete[expr], opts] は承認済み held expr を External executor (WolframScript ジョブ) へ 1 遷移 WorkflowNet として投入する。opts: \"Timeout\" (既定 3600 秒), \"BootstrapFiles\" (子プロセスで先行ロードするパッケージ), \"NotifyNotebook\" (完了 summary の書込先 NotebookObject), \"AccessSpec\" (Automatic = WolframScriptTask role), \"MaxRetries\" (既定 0), \"Handler\" (既定 \"ApprovedHeldExpr\"), \"SeatPriority\" (席取得優先度; Automatic = 40, >=90 で FE 対話用 Reserve へ食い込み可 -- ユーザー操作起点のジョブ用), \"ConfidentialHandling\" (既定 \"ReferenceOnly\"; \"EncryptedBundle\" で input/output.wxf を封印する機密ジョブ。SystemCredential の鍵が要る), \"ResultLimit\" (結果をそのまま output.wxf に書く上限のバイト数; Automatic = runner 既定 1 MB、超えると要約に置換)。返り値: <|\"Status\"->\"Submitted\", \"JobID\", \"JobDir\", \"WorkflowId\", \"Head\"|> または <|\"Status\"->\"Failed\", \"Reason\"|>。";
 
 If[! AssociationQ[$iExtHeldExprNets], $iExtHeldExprNets = <||>];
 
@@ -3517,7 +3517,12 @@ Options[ClaudeOrchestrator`Workflow`ClaudeSubmitExternalHeldExprJob] = {
   "MaxRetries"     -> 0,
   (* 席取得の優先度 (ClaudeRuntime_seatbroker)。Automatic = launcher 既定 (40)。
      >= 90 で FE 対話用 Reserve へ食い込み可 -- ユーザー操作起点のジョブ用。 *)
-  "SeatPriority"   -> Automatic
+  "SeatPriority"   -> Automatic,
+  (* 2026-11-20 (純加法): "EncryptedBundle" で input/output.wxf を封印する機密ジョブ (runner Phase 4.B、
+     SystemCredential の鍵が要る。準備できなければ runner が fail-closed で投入しない)。
+     "ResultLimit": 結果をそのまま output.wxf に書く上限のバイト数 (Automatic = runner 既定 1 MB)。 *)
+  "ConfidentialHandling" -> "ReferenceOnly",
+  "ResultLimit"    -> Automatic
 };
 
 ClaudeOrchestrator`Workflow`ClaudeSubmitExternalHeldExprJob[
@@ -3582,16 +3587,20 @@ ClaudeOrchestrator`Workflow`ClaudeSubmitExternalHeldExprJob[
                 "BootstrapFiles" -> OptionValue["BootstrapFiles"],
                 "NotifyNotebook" -> OptionValue["NotifyNotebook"],
                 "ResultRetriever"-> OptionValue["ResultRetriever"],
-                "SeatPriority"   -> OptionValue["SeatPriority"]|>|>]|>]],
+                "SeatPriority"   -> OptionValue["SeatPriority"],
+                "ConfidentialHandling" -> Replace[OptionValue["ConfidentialHandling"],
+                  Except["EncryptedBundle" | "ReferenceOnly"] -> "ReferenceOnly"]|>|>]|>]],
       $Failed];
     If[! StringQ[wid],
       Return[<|"Status" -> "Failed", "Reason" -> "NetCreateFailed"|>]];
 
     ClaudeSubmitToken[wid, WorkflowToken["Kind" -> "Task",
-      "Payload" -> <|
+      "Payload" -> Join[<|
         "HeldExpr"       -> held,
         "AllowedHeads"   -> {headName},
-        "TimeConstraint" -> Max[60, timeout - 60]|>]];
+        "TimeConstraint" -> Max[60, timeout - 60]|>,
+        With[{rl = OptionValue["ResultLimit"]},
+          If[IntegerQ[rl] && rl > 0, <|"ResultLimit" -> rl|>, <||>]]]]];
     ClaudeSubmitToken[wid, WorkflowToken["Kind" -> "Slot"], "Slots"];
     stepR = Quiet @ Check[ClaudeStepWorkflow[wid], $Failed];
 
