@@ -319,7 +319,7 @@ iTWReadFile[path_String] := Module[{ba},
     True, Missing["ReadFailed", path]]];
 
 (* tmp+rename \:306e\:539f\:5b50\:7684\:66f8\:304d\:8fbc\:307f (Windows \:306f Rename \:5148\:5728\:3067\:5931\:6557\:3059\:308b\:305f\:3081\:9000\:907f\:524a\:9664)\:3002 *)
-iTWWriteFile[path_String, content_String] := Module[{dir, tmp, strm, ok = True},
+iTWWriteFile[path_String, content_String] := Module[{dir, tmp, strm, ok = True, res},
   dir = DirectoryName[path];
   If[dir =!= "", iTWEnsureDir[dir]];
   tmp = path <> ".tmp-" <> ToString[$ProcessID] <> "-" <> ToString[RandomInteger[10^6]];
@@ -329,11 +329,26 @@ iTWWriteFile[path_String, content_String] := Module[{dir, tmp, strm, ok = True},
     Close[strm],
     ok = False];
   If[!ok, Return[$Failed]];
-  Quiet @ Check[
+  res = Quiet @ Check[
     If[FileExistsQ[path], DeleteFile[path]];
     RenameFile[tmp, path];
     path,
-    Quiet @ Check[DeleteFile[tmp], Null]; $Failed]];
+    Quiet @ Check[DeleteFile[tmp], Null]; $Failed];
+  (* 2026-11-25: wiki 層の書き込みの記録点。書き込みの成否の判定 (上の Check) の外で呼ぶ: 記録の失敗で書き込みを失敗にしない *)
+  If[StringQ[res], iTWRecordWikiWrite[res]];
+  res];
+
+(* 2026-11-25: wiki 層 (wiki/*.md・wiki/patterns/*.md) の書き込みの記録点 (弱結合: SourceVault_integrity.wl の
+   SourceVaultProvRecordTurnWikiWrite が無ければ何もしない)。Maintainer は約 6 時間ごとに logs.md とパターンを書き、そのたびに
+   SystemDoctor の Instructions が「記録の無い変更」の障害になっていた。書き込み口を通った版に記録 (同期鍵の MAC) を残し、
+   InstructionDrift はその記録がある版を障害にしない。wiki 層かどうかの最終の判定は SourceVault の側で行う (ここは安い前判定だけ) *)
+iTWRecordWikiWrite[path_String] := Quiet[
+  If[StringEndsQ[ToLowerCase[path], ".md"] &&
+      Length[DownValues[SourceVault`SourceVaultProvRecordTurnWikiWrite]] > 0 &&
+      StringStartsQ[ToLowerCase[ExpandFileName[path]], ToLowerCase[ExpandFileName[iTWPath["wiki"]]]],
+    SourceVault`SourceVaultProvRecordTurnWikiWrite[path],
+    Null]];
+iTWRecordWikiWrite[_] := Null;
 
 iTWAppendFile[path_String, content_String] := Module[{cur},
   cur = iTWReadFile[path];
