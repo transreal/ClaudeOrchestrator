@@ -133,12 +133,13 @@ Summary 投影は先頭 400 字に切り詰めるため、Proposer は必須事�
 ## 定期維持 tick (観測モードの自動化)
 ### ClaudeTurnWikiMaintainTick[opts]
 service heartbeat から呼ばれる定期ステップ = **Collect (watermark で未消費トレースのみ、全モデル) + Maintain** だけ。提案・ゲート・手順書変更は行わず Iteration も進めない (パターン集だけが育つ)。ガード順: 永続 AutoMaintain フラグ (`"Force"->True` で無視) → 最小間隔 (`MaintainIntervalSeconds`, 既定 6h。Force で無視) → 排他ロック `locks/maintain-tick.lock` (対話/service カーネルの同時実行防止。`"LockStaleSeconds"` 超の stale は奪う) → LLM 可用性 (`"AvailabilityFn"` 引数なし関数。Automatic = LLMFn 明示なら常に可、次に `ClaudeCode`ClaudeBackendAvailableQ`、次に SourceVault の /v1/models 照会 ([SourceVault_mining](https://github.com/transreal/SourceVault_mining))、いずれも無ければ軽量 ping)。
-消費済みマークは Maintainer 成功時のみ (失敗分は次回再挑戦、上限 2000 件)。最終 tick 時刻は LLMUnavailable/NoNewTraces/失敗でも毎回更新 (LLM 連打防止)。**毒トレースガード**: 同一トレース集合で連続 `$ClaudeTurnWikiMaxFailStreak` 回失敗したら消費済みにして "GaveUp" (watermark の FailStreak/FailSetKey)。
+**LLM 可用性はロックを取る前に見る** (2026-12-08)。tick は複数の PC の service が同じ Dropbox の root で回すので、LLM が使えなかったことは共有の watermark に書かず、その PC の記録 `<root>/machines/<PC>.json` (書き手はその PC だけ) にだけ書く。その PC だけが `"UnavailableBackoffSeconds"` (既定 = MaintainIntervalSeconds) の間待ち、ほかの PC は待たない (旧版は共有の最終 tick 時刻を進めたため、LLM の無い PC が 6 時間の枠を取り、LM Studio のある PC が止まっていた)。その PC で LLM が使えた tick はその PC の待ちを解く。ロックを取ったあとで watermark を読み直し、その間に別の PC が tick を済ませていたら走らない (`"Scope"->"AfterLock"`)。
+消費済みマークは Maintainer 成功時のみ (失敗分は次回再挑戦、上限 2000 件)。共有の最終 tick 時刻は NoNewTraces/失敗でも毎回更新 (LLM 連打防止)。**毒トレースガード**: 同一トレース集合で連続 `$ClaudeTurnWikiMaxFailStreak` 回失敗したら消費済みにして "GaveUp" (watermark の FailStreak/FailSetKey)。
 AutoLevel が True なら Advice+Apply も行う。
 JSON は `Developer`ReadRawJSONString` 優先 (ImportString RawJSON は日本語で失敗する)。
 → `<|"Status"("OK"|"GaveUp"|"LLMFailed"|"ParseFailed"|..), "Traces", "Maintain", "Consumed", "FailStreak", "Levels"(AutoLevel 無効なら <|"Status"->"Disabled"|>)|>`
-早期 return: `<|"Status"->"Disabled"|"LLMUnavailable"|"NoNewTraces"|>`, `<|"Status"->"IntervalNotElapsed","NextInSeconds"|>`, `<|"Status"->"Locked","Acquired"->False,"Holder",..|>`
-Options: `"Force"`->False, `"LLMFn"`->Automatic, `"TracesFn"`->Automatic, `"AvailabilityFn"`->Automatic, `"MinIntervalSeconds"`->Automatic, `"MaxFail"`->5, `"MaxPass"`->3, `"LockStaleSeconds"`->1800
+早期 return: `<|"Status"->"Disabled"|"NoNewTraces"|>`, `<|"Status"->"LLMUnavailable","Machine"|>`, `<|"Status"->"IntervalNotElapsed","NextInSeconds"|>` (この PC だけの待ちなら `"Scope"->"Machine","Reason"->"LLMUnavailable","Machine"`、ロック後の読み直しなら `"Scope"->"AfterLock"`), `<|"Status"->"Locked","Acquired"->False,"Holder",..|>`
+Options: `"Force"`->False, `"LLMFn"`->Automatic, `"TracesFn"`->Automatic, `"AvailabilityFn"`->Automatic, `"MinIntervalSeconds"`->Automatic, `"UnavailableBackoffSeconds"`->Automatic (= 最小間隔), `"MaxFail"`->5, `"MaxPass"`->3, `"LockStaleSeconds"`->1800
 
 ### ClaudeTurnWikiSettings[]
 設定は `<root>/settings.json` に永続化 (Dropbox 共有なので対話カーネルで ON にした値を headless の service カーネルがそのまま読む)。
@@ -151,7 +152,7 @@ Options: `"Force"`->False, `"LLMFn"`->Automatic, `"TracesFn"`->Automatic, `"Avai
 永続 AutoMaintain フラグ。
 
 ### ClaudeTurnWikiMaintainTickStatus[]
-→ `<|"AutoMaintain","IntervalSeconds","LastTickAtUTC","TickCount","ConsumedTraces","LastResult","Lock"|>`
+→ `<|"AutoMaintain","IntervalSeconds","LastTickAtUTC","TickCount","ConsumedTraces","LastResult","Lock","Machine","Machines"|>`。`"LastResult"` は共有の watermark の値 (LLMUnavailable はここに出ない)。`"Machine"` はこの PC の鍵 (`$MachineName` を小文字にしたもの)、`"Machines"` は PC ごとの記録 `<|PC -> <|"LastResult","LastUnavailableAtUTC","UnavailableCount","LastAvailableAtUTC","UpdatedAtUTC",..|>|>`。
 
 ### service heartbeat への登録 (SourceVault_servicemanager.wl)
 [SourceVault_servicemanager](https://github.com/transreal/SourceVault_servicemanager) の `SourceVaultServiceMain` heartbeat ループが `$SourceVaultTurnWikiTickIntervalSeconds` (既定 600s = 判定周期のみ) ごとに `ClaudeTurnWikiMaintainTick["MaxFail"->3,"MaxPass"->2]` を `iSMSafeHook` (TimeConstrained 720s = LLM timeout 480s + 採取/適用) で呼ぶ。実際の発火は settings.json 側の AutoMaintain / MaintainIntervalSeconds (既定 6h) が決める二段構え (Cane anomaly と同型)。起動直後は 1 周期遅らせる (heartbeat 停止→watchdog 誤再起動の前例)。結果は `heartbeat.json` の `"TurnWiki"->{LastTickAtUTC, LastStatus}` と service log `TurnWikiMaintainTick` (Disabled/IntervalNotElapsed/NoNewTraces は記録しない) に出る。

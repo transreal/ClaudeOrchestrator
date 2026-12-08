@@ -203,7 +203,7 @@ ClaudeTurnWikiMaintainTick::usage =
   "ClaudeTurnWikiMaintainTick[opts] is the periodic maintenance step for service/heartbeat use: Collect (only traces not yet consumed, per watermark) + Maintain (Wiki Maintainer). No proposal, no gating, no skill change. Guards: persisted AutoMaintain flag (unless \"Force\"->True), minimum interval, cross-kernel lock file, LLM availability. Returns <|\"Status\"->\"OK\"|\"Disabled\"|\"IntervalNotElapsed\"|\"Locked\"|\"LLMUnavailable\"|\"NoNewTraces\"|..., ...|>.";
 
 ClaudeTurnWikiMaintainTickStatus::usage =
-  "ClaudeTurnWikiMaintainTickStatus[] reports the watermark (last tick time, consumed trace count) and lock state.";
+  "ClaudeTurnWikiMaintainTickStatus[] reports the watermark (last tick time, consumed trace count), lock state, this machine's key (\"Machine\") and the per-machine records (\"Machines\": LLM unavailability is recorded only there, never in the shared watermark).";
 
 (* ---- model profiles / adaptive DirectiveLevel / views (2026-09-08) ---- *)
 
@@ -2025,9 +2025,43 @@ iTWLLMPingQ[llmFn_] := Module[{r},
     llmFn["Reply with the single word OK.", "You are a health check. Reply with OK."], $Failed];
   StringQ[r]];
 
+(* 2026-12-08: PC ごとの記録 machines/<PC>.json。
+   tick は複数の PC の service (rapterlake4t・strixhalo128) が同じ Dropbox の root で回す。旧版は LLM が使えなかったことも
+   共有の watermark の LastTickAbs に書いたので、LLM の無い PC が 6 時間の枠を取って LLMUnavailable を記録すると、
+   LM Studio のある PC が IntervalNotElapsed で止まった (実測: 2026-12-07 13:23Z から 3 回続けて)。
+   いまは LLM が使えなかったことをその PC のファイルにだけ書き (書き手が 1 人なので Dropbox の競合コピーにならない)、
+   その PC だけが "UnavailableBackoffSeconds" (既定 = MaintainIntervalSeconds) の間待つ。共有の watermark は変えない。
+   試験は $iTWMachineNameOverride で別の PC を真似る。 *)
+If[!ValueQ[$iTWMachineNameOverride], $iTWMachineNameOverride = None];
+
+iTWMachineKey[] := Module[
+  {n = If[StringQ[$iTWMachineNameOverride], $iTWMachineNameOverride, ToString[$MachineName]]},
+  n = StringReplace[ToLowerCase[n], Except[WordCharacter | "-"] -> "_"];
+  If[n === "", "unknown", n]];
+
+iTWMachineStatePath[] := iTWPath["machines", iTWMachineKey[] <> ".json"];
+
+iTWLoadMachineState[] := Module[{s = iTWReadFile[iTWMachineStatePath[]], a},
+  a = If[StringQ[s], iTWFromJSON[s], $Failed];
+  If[AssociationQ[a], a, <||>]];
+
+iTWSaveMachineState[a_Association] := iTWWriteFile[iTWMachineStatePath[],
+  iTWToJSON[Join[a, <|"Machine" -> iTWMachineKey[], "UpdatedAtUTC" -> iTWNowISO[]|>]]];
+
+(* 全 PC の記録 (表示用。数値の時刻は落とす) *)
+iTWMachineStates[] := Module[
+  {files = Quiet @ Check[FileNames["*.json", iTWPath["machines"]], {}]},
+  If[!ListQ[files], files = {}];
+  Association @ Map[
+    Function[f, With[{s = iTWReadFile[f]},
+      FileBaseName[f] -> With[{a = If[StringQ[s], iTWFromJSON[s], $Failed]},
+        If[AssociationQ[a], KeyDrop[a, {"LastUnavailableAbs"}], <||>]]]],
+    files]];
+
 Options[ClaudeTurnWikiMaintainTick] = {
   "Force" -> False, "LLMFn" -> Automatic, "TracesFn" -> Automatic,
   "AvailabilityFn" -> Automatic, "MinIntervalSeconds" -> Automatic,
+  "UnavailableBackoffSeconds" -> Automatic,
   "MaxFail" -> 5, "MaxPass" -> 3, "LockStaleSeconds" -> 1800};
 
 (* Collect + Maintain \:306e\:307f (\:63d0\:6848\:30fb\:30b2\:30fc\:30c8\:30fb\:624b\:9806\:66f8\:5909\:66f4\:306f\:884c\:308f\:306a\:3044 = \:89b3\:6e2c\:30e2\:30fc\:30c9\:306e\:81ea\:52d5\:5316)\:3002
@@ -2035,7 +2069,7 @@ Options[ClaudeTurnWikiMaintainTick] = {
 ClaudeTurnWikiMaintainTick[opts : OptionsPattern[]] := Module[
   {settings, wm, now = AbsoluteTime[], interval, lock, llmFn, avail, traces, m,
    seen, newSeen, iter, res, force = TrueQ[OptionValue["Force"]],
-   ids, setKey, status, streak},
+   ids, setKey, status, streak, ms, backoff},
   ClaudeTurnWikiInitialize[];
   settings = ClaudeTurnWikiSettings[];
   If[!force && !TrueQ[settings["AutoMaintain"]],
@@ -2046,21 +2080,21 @@ ClaudeTurnWikiMaintainTick[opts : OptionsPattern[]] := Module[
   If[!force && NumberQ[Lookup[wm, "LastTickAbs", Null]] && now - wm["LastTickAbs"] < interval,
     Return[<|"Status" -> "IntervalNotElapsed",
       "NextInSeconds" -> Round[interval - (now - wm["LastTickAbs"])]|>]];
-  lock = iTWAcquireLock[OptionValue["LockStaleSeconds"]];
-  If[!TrueQ[lock["Acquired"]], Return[Append[lock, "Status" -> "Locked"]]];
-  res = Catch[
-    (* LLM \:4e0d\:53ef\:7528\:3067\:7d42\:308f\:308b\:5834\:5408\:3082\:6700\:7d42 tick \:6642\:523b\:3092\:8a18\:9332\:3059\:308b (service \:306e\:5224\:5b9a\:5468\:671f\:3054\:3068\:306b
-       \:518d\:8a66\:884c\:305b\:305a\:3001\:8a2d\:5b9a\:306e MaintainIntervalSeconds \:306b\:5f93\:308f\:305b\:308b\:3002\:5b9f\:6e2c: \:65e7\:7248\:306f 10 \:5206\:304a\:304d\:306b
-       LLMUnavailable \:3092\:7e70\:308a\:8fd4\:3057\:305f)\:3002 *)
-    Module[{markUnavailable},
-      markUnavailable := (
-        wm["LastTickAbs"] = now; wm["LastTickAtUTC"] = iTWNowISO[];
-        wm["TickCount"] = Lookup[wm, "TickCount", 0] + 1;
-        wm["LastResult"] = "LLMUnavailable"; iTWSaveWatermark[wm]);
-      llmFn = iTWResolveLLMFn[OptionValue["LLMFn"]];
-      If[MissingQ[llmFn], markUnavailable; Throw[<|"Status" -> "LLMUnavailable"|>]];
-    avail = OptionValue["AvailabilityFn"];
-    avail = Which[
+  (* この PC だけの待ち: 前回この PC で LLM が使えなかったら、待つのはこの PC だけ
+     (service の判定周期 600s ごとに LLMUnavailable を繰り返さないための待ち。旧版はこれを共有の watermark でしていた)。 *)
+  ms = iTWLoadMachineState[];
+  backoff = OptionValue["UnavailableBackoffSeconds"];
+  If[!NumericQ[backoff], backoff = interval];
+  If[!force && NumberQ[Lookup[ms, "LastUnavailableAbs", Null]] && now - ms["LastUnavailableAbs"] < backoff,
+    Return[<|"Status" -> "IntervalNotElapsed", "Scope" -> "Machine",
+      "Reason" -> "LLMUnavailable", "Machine" -> iTWMachineKey[],
+      "NextInSeconds" -> Round[backoff - (now - ms["LastUnavailableAbs"])]|>]];
+  (* LLM の可用性はロックを取る前に見る (LLM の無い PC がロックを取って、LLM のある PC を Locked にしない)。
+     使えなければこの PC の記録にだけ書き、共有の watermark (LastTickAbs・TickCount・LastResult) は変えない。 *)
+  llmFn = iTWResolveLLMFn[OptionValue["LLMFn"]];
+  avail = OptionValue["AvailabilityFn"];
+  avail = Which[
+      MissingQ[llmFn], False,
       avail =!= Automatic, TrueQ[Quiet @ Check[avail[], False]],
       OptionValue["LLMFn"] =!= Automatic, True,
       (* ClaudeBackendAvailableQ \:306f <|"Available"->True|False, "Reason"->..|> \:3092\:8fd4\:3059
@@ -2076,7 +2110,22 @@ ClaudeTurnWikiMaintainTick[opts : OptionsPattern[]] := Module[
         With[{r = Quiet @ Check[ToExpression["SourceVault`Private`iSVMResolveLocalLLM"][], $Failed]},
           StringQ[r] || (AssociationQ[r] && StringQ[Lookup[r, "Model", Missing[]]])],
       True, iTWLLMPingQ[llmFn]];
-    If[!avail, markUnavailable; Throw[<|"Status" -> "LLMUnavailable"|>]]];
+  If[!avail,
+    iTWSaveMachineState[Join[ms, <|"LastUnavailableAbs" -> now,
+      "LastUnavailableAtUTC" -> iTWNowISO[],
+      "UnavailableCount" -> Lookup[ms, "UnavailableCount", 0] + 1,
+      "LastResult" -> "LLMUnavailable"|>]];
+    Return[<|"Status" -> "LLMUnavailable", "Machine" -> iTWMachineKey[]|>]];
+  lock = iTWAcquireLock[OptionValue["LockStaleSeconds"]];
+  If[!TrueQ[lock["Acquired"]], Return[Append[lock, "Status" -> "Locked"]]];
+  (* ロックを取ったあとで watermark を読み直す: 最初に読んでからロックを取るまでに別の PC が tick を
+     済ませていたら、同じ枠でもう 1 回 Maintainer を走らせない (2 台が同時に logs.md を書くと Dropbox の競合コピーになる)。 *)
+  wm = iTWLoadWatermark[];
+  If[!force && NumberQ[Lookup[wm, "LastTickAbs", Null]] && now - wm["LastTickAbs"] < interval,
+    iTWReleaseLock[];
+    Return[<|"Status" -> "IntervalNotElapsed", "Scope" -> "AfterLock",
+      "NextInSeconds" -> Round[interval - (now - wm["LastTickAbs"])]|>]];
+  res = Catch[
     seen = Lookup[wm, "SeenTraceIds", {}];
     If[!ListQ[seen], seen = {}];
     traces = ClaudeTurnWikiCollectTraces["TracesFn" -> OptionValue["TracesFn"],
@@ -2120,6 +2169,10 @@ ClaudeTurnWikiMaintainTick[opts : OptionsPattern[]] := Module[
         Quiet @ Check[ClaudeTurnWikiApplyDirectiveLevels[], <|"Status" -> "Error"|>],
         <|"Status" -> "Disabled"|>]|>];
   iTWReleaseLock[];
+  (* この PC では LLM が使えた: この PC の待ちを解き、結果を残す (書き手はこの PC だけ) *)
+  iTWSaveMachineState[Join[ms, <|"LastUnavailableAbs" -> Null,
+    "LastAvailableAtUTC" -> iTWNowISO[],
+    "LastResult" -> If[AssociationQ[res], Lookup[res, "Status", "?"], "?"]|>]];
   res];
 
 ClaudeTurnWikiMaintainTickStatus[] := Module[{wm = iTWLoadWatermark[], c, lock},
@@ -2131,7 +2184,10 @@ ClaudeTurnWikiMaintainTickStatus[] := Module[{wm = iTWLoadWatermark[], c, lock},
     "TickCount" -> Lookup[wm, "TickCount", 0],
     "ConsumedTraces" -> Length[Lookup[wm, "SeenTraceIds", {}]],
     "LastResult" -> Lookup[wm, "LastResult", None],
-    "Lock" -> If[AssociationQ[lock], KeyTake[lock, {"Owner", "AcquiredAtUTC"}], None]|>];
+    "Lock" -> If[AssociationQ[lock], KeyTake[lock, {"Owner", "AcquiredAtUTC"}], None],
+    (* 2026-12-08: PC ごとの記録 (LLM が使えなかったことはここにだけ出る) *)
+    "Machine" -> iTWMachineKey[],
+    "Machines" -> iTWMachineStates[]|>];
 
 
 
