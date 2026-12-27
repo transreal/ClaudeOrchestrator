@@ -70,7 +70,8 @@ Verbose -> True で Model を指定すると、deferred 経路と同期の Query
 Plan / Worker / Reduce を deferred にするのは、同期版でも同じモデルに同じ送り方をしていた場合だけ:
 - claude CLI (StartProcess で起動): Model -> {"claudecode", m} のとき (QueryFunction の指定に関係なく。起動の間だけ $ClaudeModel を m に束縛し CLI の --model に反映)、または Model と QueryFunction がともに Automatic で $ClaudeModel が CLI 用の指定 (Automatic / 文字列 / {"claudecode", m}) のとき。
 - CLI 以外 (claudecode の runtime adapter の QueryProviderAsync で起動): ローカル LLM (lmstudio / llamacpp / freetoken)、zai、kimi、ツールループが有効な openai。Model (Automatic なら起動時の $ClaudeModel) がこれに当たり QueryFunction が Automatic のとき、ClaudeRunOrchestrationAsync を評価した時点 (前面評価) で同じモデル用の adapter を作っておき、tick からはそれで起動する。送る前の検査は同期版と同じで、課金 API なら評価したノートブックで課金 API が許可されていること、LAN 上のローカル LLM なら ClaudeLocalLLMAccessCheck (PL 1.0) を通ること。満たさなければ同期版。
-- それ以外は従来どおり同期版 (tick の中で完了まで待つ): anthropic、ツールループ無しの openai、文字列の Model、QueryFunction の明示、Model と QueryFunction が Automatic で A4ResolveQueryFnForRole の Path が "CLI" でない role の worker。adapter やプロンプトが組めない、プロセスが起動しないなど deferred の起動に失敗したときも同期版に落ちる。
+- Model と QueryFunction が Automatic で、A4ResolveQueryFnForRole が既定とは別のモデルへ振る role の worker (既定では Explore / Verify): そのモデルが上の「CLI 以外」に当たれば、role 用の adapter を同じく前面評価の間に作り、同じ検査をして非同期で送る。
+- それ以外は従来どおり同期版 (tick の中で完了まで待つ): anthropic、ツールループ無しの openai、文字列の Model、QueryFunction の明示。adapter やプロンプトが組めない、プロセスが起動しないなど deferred の起動に失敗したときも同期版に落ちる。
 
 ### ClaudeOrchestrationStatus[orchJobId] → Association
 ジョブの現在状態。→ `<|"Status"->"Planning"|"Spawning"|"Reducing"|"Committing"|"Done"|"Failed", "Phase"->..., "ElapsedSecs"->..., "PlanJobId"->..., "SpawnJobId"->...|>`
@@ -173,7 +174,7 @@ repository 読込を再試行 (path 指定可)。auto-load フラグをリセッ
 True で directive prefix 構築のたびに診断出力。
 
 ## Routing 統合 (ClaudeOrchestrator` 名前空間)
-queryFn 振り分け (= どの LLM が走るか) を扱う。CLI = ClaudeQueryBg / API = iQueryViaAPI。Model spec: String "claude-*" -> CLI (Model オプションは渡さず常に CLI 既定モデル)、ローカル名 "qwen.."/"llama.."/"mistral.."/"phi-.."/"deepseek.."/"gemma.." -> $ClaudePrivateModel に展開して API、List {prov,model,url} -> API、Automatic+role -> role 別 default ($ClaudeRoleDefaultModels、既定 "claude-opus-4.7")。明示的な queryFn (Symbol/Function) は常に passthrough。API/CLI いずれも使えない場合は空文字列を返す queryFn にフォールバック。API 経路の queryFn は送信前に claudecode の ClaudeLocalLLMAccessCheck (PL 1.0 とみなす) で LAN 上のローカル LLM へ送ってよいかを確かめ、止められたら "Error: ..." 文字列を返す。`$ClaudeOrchestratorEnableRouting` (既定 True) で統合自体を無効化可能。
+queryFn 振り分け (= どの LLM が走るか) を扱う。CLI = ClaudeQueryBg / API = iQueryViaAPI。Model spec: String "claude-*" -> CLI (Model オプションは渡さず常に CLI 既定モデル)、ローカル名 "qwen.."/"llama.."/"mistral.."/"phi-.."/"deepseek.."/"gemma.."/"muse-glimmer.." -> $ClaudePrivateModel に展開して API、List {prov,model,url} -> API、Automatic+role -> role 別 default ($ClaudeRoleDefaultModels、既定 "claude-opus-4.7")。role 別 default の値 {provider, model} は、ローカル以外の provider なら CLI、ローカル (lmstudio / freetoken / llamacpp) なら API になる。ローカルの送り先は、{provider, model, url} と URL まで書いてあればそれ、無ければ起動時の $ClaudeModel がローカルならそのモデル、そうでなければ $ClaudePrivateModel。どちらも無ければ CLI (ConfidentialDraft だけは CLI に落とさず、$ClaudeModel も見ない)。明示的な queryFn (Symbol/Function) は常に passthrough。API/CLI いずれも使えない場合は空文字列を返す queryFn にフォールバック。API 経路の queryFn は送信前に claudecode の ClaudeLocalLLMAccessCheck (PL 1.0 とみなす) で LAN 上のローカル LLM へ送ってよいかを確かめ、止められたら "Error: ..." 文字列を返す。`$ClaudeOrchestratorEnableRouting` (既定 True) で統合自体を無効化可能。
 
 ### ClaudeOrchestrator`RoutingEnabledQ[] → True/False
 CLI または API の少なくとも一方が呼び出し可能なら True。

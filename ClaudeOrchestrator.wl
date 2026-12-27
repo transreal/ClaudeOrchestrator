@@ -3011,7 +3011,7 @@ iLaunchSingleWorker[task_Association, builder_, queryFn_,
     (* 2026-11-06: CLI 以外 (LM Studio / llama.cpp / zai / kimi / openai ツールループ) は
        前面で作った adapter の QueryProviderAsync で起動して戻る。起動できなければ同期版 *)
     If[ListQ[target],
-      With[{rs = iOrchLaunchAsyncAPI[prompt], tsk = task, adp = adapter},
+      With[{rs = iOrchLaunchAsyncAPI[prompt, role], tsk = task, adp = adapter},
         If[AssociationQ[rs],
           Return[Append[rs, "parseFn" -> Function[{raw},
             iParseWorkerResult[tsk, adp, raw]]]],
@@ -6154,8 +6154,10 @@ iLocalLLMGuarded[spec_, call_] :=
      adapter の QueryProviderAsync (ClaudeEval の非同期経路と同じ起動) を "RawPrompt" で借りる。
      送る前の関所は同期版と同じ: LAN のローカル LLM は距離の上限 (rule 107、PL 1.0)、課金 API は
      起動時のノートブックの許可 (iQueryViaAPI と同じ判定を前面評価の間に 1 回)。
-   - それ以外 (anthropic、ツールループ無しの openai、A4 が role 別に別モデルへ振る worker) は
-     従来どおり同期版のまま (経路を黙って変えない)。 *)
+   - それ以外 (anthropic、ツールループ無しの openai) は従来どおり同期版のまま (経路を黙って変えない)。
+   2026-12-27: A4 が role 別に別のモデルへ振る worker も、そのモデルに非同期の口があれば非同期で送る
+   ("RoleCtx")。Explore / Verify がローカル LLM に振られるようになり、同期版のままだと 1 件数分の
+   応答待ちが tick の中で続く (上と同じフリーズ) ため。 *)
 iOrchDeferrableModelQ[model_] :=
   MatchQ[model, {p_String, m_String, ___} /;
     ToLowerCase[p] === "claudecode" && StringTrim[m] =!= ""];
@@ -6182,10 +6184,16 @@ iOrchAsyncAPIModelQ[m_] :=
      "Model"   : Model オプション (指定なしは None)
      "Spec"    : 非同期で送る CLI 以外のモデル (Model か、Automatic なら起動時の $ClaudeModel)
      "Adapter" : Spec 用に前面で作った runtime adapter (QueryProviderAsync を借りる)
-     "PaidOK"  : Spec が課金 API なら、起動時のノートブックの課金 API 許可 (同期版と同じ判定) *)
+     "PaidOK"  : Spec が課金 API なら、起動時のノートブックの課金 API 許可 (同期版と同じ判定)
+     "RoleCtx" : role -> <|"Spec", "Adapter", "PaidOK"|>。A4 が既定とは別のモデルへ振る role の分
+                 (Model も QueryFunction も指定が無いときだけ) *)
 If[! ValueQ[$iOrchAsyncCtx], $iOrchAsyncCtx = None];
 
 iOrchCtxModel[ctx_] := If[AssociationQ[ctx], Lookup[ctx, "Model", None], None];
+(* role 専用の起動文脈 (無ければ None) *)
+iOrchRoleCtx[ctx_, role_] :=
+  With[{t = If[AssociationQ[ctx], Lookup[ctx, "RoleCtx", <||>], <||>]},
+    If[AssociationQ[t], Lookup[t, role, None], None]];
 
 SetAttributes[iOrchWithModel, HoldRest];
 iOrchWithModel[ctx_, expr_] :=
@@ -6219,15 +6227,19 @@ iOrchAsyncAPIReadyQ[ctx_, spec_] :=
    - Model 指定 (claude CLI): 同期ラッパも全 role をそのモデルの CLI に送っていた → "CLI"
    - Model 指定 (iOrchAsyncAPIModelQ): 同期ラッパも全 role をそのモデルに送っていた → 関所を通れば API
    - それ以外で queryFn 明示 (ラッパ、呼び出し側の関数): 同期版のまま
-   - queryFn Automatic: worker は A4 の経路が既定モデルのときだけ、$ClaudeModel が CLI なら "CLI"、
+   - queryFn Automatic: A4 が role を別のモデルへ振るなら、前面で作った role 用の文脈 ("RoleCtx") で
+     関所を通れば API。既定モデルのままの role は、$ClaudeModel が CLI なら "CLI"、
      非同期の口があるモデルなら関所を通れば API *)
 iOrchDeferTarget[queryFn_, role_] :=
-  Module[{ctx = $iOrchAsyncCtx, m, g = ClaudeCode`$ClaudeModel},
+  Module[{ctx = $iOrchAsyncCtx, m, g = ClaudeCode`$ClaudeModel, rc},
     m = iOrchCtxModel[ctx];
+    rc = iOrchRoleCtx[ctx, role];
     Which[
       iOrchDeferrableModelQ[m], "CLI",
       iOrchAsyncAPIModelQ[m], If[iOrchAsyncAPIReadyQ[ctx, m], {"API", m}, None],
       queryFn =!= Automatic, None,
+      AssociationQ[rc],
+        If[iOrchAsyncAPIReadyQ[rc, rc["Spec"]], {"API", rc["Spec"]}, None],
       ! iOrchRoleUsesDefaultQ[role], None,
       iOrchCLIModelQ[g], "CLI",
       iOrchAsyncAPIModelQ[g], If[iOrchAsyncAPIReadyQ[ctx, g], {"API", g}, None],
@@ -6236,9 +6248,10 @@ iOrchDeferTarget[queryFn_, role_] :=
 (* 組み立て済みのプロンプトを、前面で作った adapter の QueryProviderAsync で起動する
    (claudecode の iAdapterBuildPrompt が "RawPrompt" をそのまま使う)。
    戻り値: DAG tick がポーリングする runState (proc か toolLoopId を持つ) | $Failed *)
-iOrchLaunchAsyncAPI[prompt_String] :=
-  Module[{ad = Lookup[If[AssociationQ[$iOrchAsyncCtx], $iOrchAsyncCtx, <||>], "Adapter", None],
-          rs},
+iOrchLaunchAsyncAPI[prompt_String, role_:None] :=
+  Module[{ctx = Replace[iOrchRoleCtx[$iOrchAsyncCtx, role], Except[_Association] -> $iOrchAsyncCtx],
+          ad, rs},
+    ad = Lookup[If[AssociationQ[ctx], ctx, <||>], "Adapter", None];
     If[! AssociationQ[ad] || ! MatchQ[Lookup[ad, "QueryProviderAsync", None], _Function],
       Return[$Failed]];
     rs = Quiet[ad["QueryProviderAsync"][<|"RawPrompt" -> prompt|>, <||>]];
@@ -6249,21 +6262,36 @@ iOrchLaunchAsyncAPI[prompt_String] :=
 (* 前面評価の間に非同期起動の文脈を作る (ClaudeRunOrchestrationAsync から)。
    queryFn は呼び出し側が渡した QueryFunction (ラッパに差し替える前) *)
 iOrchMakeAsyncCtx[model_, queryFn_] :=
-  Module[{eff, spec = None, adapter = None, paidOK = True, nb},
+  Module[{eff, base = <|"Spec" -> None, "Adapter" -> None, "PaidOK" -> True|>, roleCtx = <||>},
     eff = If[model === Automatic, ClaudeCode`$ClaudeModel, model];
-    If[queryFn === Automatic && iOrchAsyncAPIModelQ[eff],
-      spec = eff;
-      nb = Quiet[EvaluationNotebook[]];
-      If[Head[nb] =!= NotebookObject, nb = None];
-      adapter = Quiet @ ClaudeCode`ClaudeBuildRuntimeAdapter[nb,
-        "Model" -> spec, "SyncProvider" -> False];
-      If[! AssociationQ[adapter], adapter = None];
-      If[TrueQ[Quiet @ ClaudeCode`Private`iClaudePaidModelQ[spec[[1]], spec[[2]]]],
-        paidOK = TrueQ[Quiet @ ClaudeCode`Private`iClaudePaidAPIAllowedHereQ[]]]];
-    <|"Model"   -> If[model === Automatic, None, model],
-      "Spec"    -> spec,
-      "Adapter" -> adapter,
-      "PaidOK"  -> paidOK|>];
+    If[queryFn === Automatic,
+      If[iOrchAsyncAPIModelQ[eff], base = iOrchMakeSpecCtx[eff]];
+      If[model === Automatic, roleCtx = iOrchMakeRoleCtx[base]]];
+    Join[<|"Model" -> If[model === Automatic, None, model]|>, base, <|"RoleCtx" -> roleCtx|>]];
+
+(* 1 つのモデル指定の分: 借りる adapter と、課金 API の許可 *)
+iOrchMakeSpecCtx[spec_] :=
+  Module[{adapter, paidOK = True, nb = Quiet[EvaluationNotebook[]]},
+    If[Head[nb] =!= NotebookObject, nb = None];
+    adapter = Quiet @ ClaudeCode`ClaudeBuildRuntimeAdapter[nb,
+      "Model" -> spec, "SyncProvider" -> False];
+    If[! AssociationQ[adapter], adapter = None];
+    If[TrueQ[Quiet @ ClaudeCode`Private`iClaudePaidModelQ[spec[[1]], spec[[2]]]],
+      paidOK = TrueQ[Quiet @ ClaudeCode`Private`iClaudePaidAPIAllowedHereQ[]]];
+    <|"Spec" -> spec, "Adapter" -> adapter, "PaidOK" -> paidOK|>];
+
+(* A4 が既定とは別のモデルへ振る role の分。同じモデルの adapter は 1 つを使い回す。
+   非同期の口が無いモデルに振られた role は入れない (同期版のまま) *)
+iOrchMakeRoleCtx[base_Association] :=
+  Module[{specs, made = <|Lookup[base, "Spec", None] -> base|>},
+    specs = Select[AssociationMap[iOrchRoleAPISpec, $ClaudeOrchestratorRoles], iOrchAsyncAPIModelQ];
+    Scan[If[! KeyExistsQ[made, #], made[#] = iOrchMakeSpecCtx[#]] &, DeleteDuplicates[Values[specs]]];
+    Map[made[#] &, specs]];
+
+(* worker の role が A4 で既定以外のモデルへ送られるときの、そのモデル指定 (無ければ None) *)
+iOrchRoleAPISpec[role_] :=
+  With[{r = Quiet @ ClaudeOrchestrator`A4ResolveQueryFnForRole[Automatic, Automatic, role]},
+    If[AssociationQ[r] && Lookup[r, "Path", ""] === "API", Lookup[r, "Model", None], None]];
 
 iOrchDeferredModel[orchId_String] :=
   With[{s = iOrchGet[orchId]},
@@ -9012,7 +9040,8 @@ iRoleDefaultModel[role_String] :=
     If[Length[Names["ClaudeDirectives`$ClaudeRoleDefaultModels"]] > 0 &&
        AssociationQ[ClaudeDirectives`$ClaudeRoleDefaultModels],
       tbl = ClaudeDirectives`$ClaudeRoleDefaultModels;
-      Lookup[tbl, role, "claude-opus-4.7"],
+      (* 2026-12-27: 値は {provider, model}。ここはモデル名の文字列を返す約束 *)
+      Replace[Lookup[tbl, role, "claude-opus-4.7"], l_List :> iExtractModelFromList[l]],
       "claude-opus-4.7"]];
 iRoleDefaultModel[___] := "claude-opus-4.7";
 
@@ -9298,6 +9327,7 @@ If[TrueQ[$ClaudeOrchestratorEnableRouting],
  *        String "qwen3.6-27b"      → $ClaudePrivateModel に自動展開して API 経路
  *        List {prov, model, url}    → API (iQueryViaAPI[prov, model, prompt, url])
  *        Automatic + role            → $ClaudeRoleDefaultModels で role 別 default を引く
+ *                                      (値は {provider, model}。iExpandRoleDefault の注)
  *        明示的な queryFn            → passthrough (ユーザー override 尊重)
  *   4. ClaudeOrchestrator 本体は触らない (既存 hook 経由)。
  *
@@ -9413,6 +9443,7 @@ iIsLocalModelString[s_String] :=
   StringQ[s] &&
   Or[
     StringContainsQ[ToLowerCase[s], "qwen"],
+    StringContainsQ[ToLowerCase[s], "muse-glimmer"],   (* 2026-12-27: LM Studio の既定 *)
     StringContainsQ[ToLowerCase[s], "llama"],
     StringContainsQ[ToLowerCase[s], "mistral"],
     StringContainsQ[ToLowerCase[s], "phi-"],
@@ -9429,6 +9460,35 @@ iExpandStringToList[s_String] :=
         priv,
       (* それ以外は String のまま *)
       True, s]];
+
+(* === role 別の既定の expansion (2026-12-27) ========================
+   $ClaudeRoleDefaultModels の値は Phase 28 で文字列から {provider, model} に変わったが、
+   iExpandStringToList は文字列しか受けないので未評価のまま残り、ローカルを指す role
+   (Explore / Verify / ConfidentialDraft) も Claude CLI へ回っていた。
+     - ローカル以外の provider: モデル名の文字列にする (= CLI 経路。今までと同じ)。課金 API の
+       provider を書いても、ここから課金経路へは振らない
+     - ローカルで URL まで書いてある {provider, model, url}: そのまま使う
+     - ローカルで {provider, model} だけ: 選択中の $ClaudeModel がローカルならそれ、そうでなければ
+       $ClaudePrivateModel。モデルと URL は PC ごとに違うので、名前より PC ごとの設定を優先する。
+       $ClaudeModel を先に見るのは、ローカルのモデルを 2 つ同時に GPU に載せないため
+     - どちらも無ければ文字列 (CLI 経路。設計どおりの fallback)
+   ConfidentialDraft は CLI へ落とさず、$ClaudeModel も見ない (LAN の別機を選んでいることがある)。 *)
+
+iLocalProviderSpecQ[spec_] :=
+  MatchQ[spec, {_String, m_String, ___} /; StringTrim[m] =!= ""] &&
+  TrueQ[Quiet @ ClaudeCode`iLocalOAIProviderQ[First[spec]]];
+
+iExpandRoleDefault[role_, spec : {_String, model_String, rest___}] :=
+  Module[{priv = iPrivateModelSpec[], cur = Quiet @ ClaudeCode`$ClaudeModel},
+    Which[
+      ! iLocalProviderSpecQ[spec], model,
+      MatchQ[{rest}, {url_String, ___} /; StringTrim[url] =!= ""], spec,
+      role =!= "ConfidentialDraft" && iLocalProviderSpecQ[cur], cur,
+      iLocalProviderSpecQ[priv], priv,
+      role === "ConfidentialDraft", {spec[[1]], model},
+      True, model]];
+iExpandRoleDefault[_, s_String] := iExpandStringToList[s];
+iExpandRoleDefault[_, _] := "claude-opus-4.7";
 
 (* === Model spec の内部解決 ====================================== *)
 
@@ -9447,7 +9507,7 @@ iResolveModelInternal[role_, model_] :=
         def = If[StringQ[role] && role =!= "",
           iRoleDefaultModelString[role],
           "claude-opus-4.7"];
-        iExpandStringToList[def]]];
+        iExpandRoleDefault[role, def]]];
 
 (* === API queryFn 構築 ============================================ *)
 
