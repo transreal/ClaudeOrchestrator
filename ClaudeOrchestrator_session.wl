@@ -2846,8 +2846,9 @@ iSesAtomicExport[path_String, expr_] :=
     tmp = path <> ".tmp-" <> ToString[$ProcessID] <> "-" <>
       ToString[RandomInteger[999999]];
     Export[tmp, expr, "WXF"];
-    If[FileExistsQ[path], Quiet @ DeleteFile[path]];
-    RenameFile[tmp, path];
+    (* 2026-12-29: 既存のファイルを先に消さず、上書きの改名 1 回で置き換える。改名が失敗しても元の内容が残る *)
+    If[! StringQ[RenameFile[tmp, path, OverwriteTarget -> True]],
+      Quiet @ DeleteFile[tmp]];
     path
   ];
 
@@ -2873,9 +2874,10 @@ iSesWriteEpisodeMeta[startSpec_Association, wid_String] :=
       path = FileNameJoin[{dir, "episode-meta.json"}];
       tmp = path <> ".tmp-" <> ToString[$ProcessID];
       Export[tmp, meta, "JSON"];
-      If[FileExistsQ[path], Quiet @ DeleteFile[path]];
-      RenameFile[tmp, path];
-      path],
+      (* 2026-12-29: 既存のファイルを先に消さず、上書きの改名 1 回で置き換える。改名が失敗しても元の内容が残る *)
+      If[StringQ[Quiet @ RenameFile[tmp, path, OverwriteTarget -> True]],
+        path,
+        Quiet @ DeleteFile[tmp]; $Failed]],
     $Failed];
 
 (* ── delivery-index / command-index (attempt-local dedup 正本 §10.3) ── *)

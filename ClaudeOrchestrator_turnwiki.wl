@@ -329,11 +329,10 @@ iTWWriteFile[path_String, content_String] := Module[{dir, tmp, strm, ok = True, 
     Close[strm],
     ok = False];
   If[!ok, Return[$Failed]];
-  res = Quiet @ Check[
-    If[FileExistsQ[path], DeleteFile[path]];
-    RenameFile[tmp, path];
+  (* 2026-12-29: 既存のファイルを先に消さず、上書きの改名 1 回で置き換える。改名が失敗しても元の内容が残る *)
+  res = If[StringQ[Quiet @ RenameFile[tmp, path, OverwriteTarget -> True]],
     path,
-    Quiet @ Check[DeleteFile[tmp], Null]; $Failed];
+    Quiet @ DeleteFile[tmp]; $Failed];
   (* 2026-11-25: wiki 層の書き込みの記録点。書き込みの成否の判定 (上の Check) の外で呼ぶ: 記録の失敗で書き込みを失敗にしない *)
   If[StringQ[res], iTWRecordWikiWrite[res]];
   res];
